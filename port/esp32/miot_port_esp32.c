@@ -11,22 +11,28 @@
  */
 #include "miot_ble/miot_crypto.h"
 #include "mbedtls/md.h"
-/* IDF v6.0 的 mbedTLS 升到 4.x：CCM/ECP/ECDH 头文件搬进 private/，
- * 传统 include 路径不再存在。两套路径都留着，同一个 port 文件兼容 3.x / 4.x。 */
-#if __has_include("mbedtls/private/ccm.h")
+/* IDF v6.0 的 mbedTLS 升到 4.x（TF-PSA）：legacy mbedtls_ecdh_* 被整体移除，
+ * ECDH 只剩 PSA key-derivation API；CCM/ECP/ECDSA 的 legacy 接口仍在
+ * （头文件搬进 mbedtls/private/）。本文件按 TF_PSA_CRYPTO 版本分两条路：
+ *   - 3.x / legacy：mbedtls_ecdh_*（老工程、IDF v5.5）
+ *   - 4.x / TF-PSA：psa_key_derivation_*（IDF v6.0+，含经典 ESP32）
+ * 两条路对外暴露同一组 miot_crypto_ops_t，SDK 核心无感知。 */
+#if __has_include("tf-psa-crypto/build_info.h")
+#include "tf-psa-crypto/build_info.h"
+#endif
+/* TF-PSA-Crypto 1.x（= mbedTLS 4.x，IDF v6.0+）才有 PSA key agreement；
+ * 旧版（IDF v5.5 / mbedTLS 3.x）走 legacy mbedtls_ecdh_*。 */
+#if defined(TF_PSA_CRYPTO_VERSION_MAJOR) && TF_PSA_CRYPTO_VERSION_MAJOR >= 1
+#define MIOT_PORT_USE_PSA 1
+#include "psa/crypto.h"
 #include "mbedtls/private/ccm.h"
 #include "mbedtls/private/ecp.h"
-#include "mbedtls/private/ecdh.h"
+#include "mbedtls/private/ecdsa.h"
+#include "mbedtls/private/sha256.h"
 #else
 #include "mbedtls/ccm.h"
 #include "mbedtls/ecp.h"
 #include "mbedtls/ecdh.h"
-#endif
-/* PSK 用的 ECDSA+SHA256 同理，4.x 也可能收进 private/，逐个探测 */
-#if __has_include("mbedtls/private/ecdsa.h")
-#include "mbedtls/private/ecdsa.h"
-#include "mbedtls/private/sha256.h"
-#else
 #include "mbedtls/ecdsa.h"
 #include "mbedtls/sha256.h"
 #endif
@@ -46,6 +52,151 @@ static int esp_rng(void *p, uint8_t *out, size_t len)
     esp_fill_random(out, len);
     return 0;
 }
+
+#ifdef MIOT_PORT_USE_PSA
+/* ================= TF-PSA (mbedTLS 4.x) 后端 =================
+ * legacy mbedtls_ecdh_* 在 4.x 被移除，ECDH 改走 PSA key derivation：
+ *   keygen  = psa_generate_key(ECDH key pair, SECP256R1) + psa_export_public_key
+ *   shared  = psa_key_derivation_setup(ECDH) → input_bytes(peer pubkey)
+ *             → key_agreement(dev key) → output_bytes(32)
+ * HMAC/AES-CCM/ECDSA 仍走 legacy 接口（4.x 保留在 mbedtls/private/ 下）。
+ * 私钥句柄是 volatile 的 PSA key slot，掉电不保存 —— 与 legacy 版语义一致，
+ * 每次启动重新生成（绑定身份本身存 NVS，不依赖私钥持久化）。 */
+
+typedef struct {
+    mbedtls_svc_key_id_t dev_key;   /* ECDH key pair slot */
+    int ready;
+} psa_ecdh_ctx_t;
+
+static psa_ecdh_ctx_t s_psa_ecdh;
+
+static int psa_hmac_sha256(void *ctx, const uint8_t *key, size_t klen,
+                           const uint8_t *data, size_t dlen, uint8_t out[32])
+{
+    (void)ctx;
+    const mbedtls_md_info_t *md = mbedtls_md_info_from_type(MBEDTLS_MD_SHA256);
+    return mbedtls_md_hmac(md, key, klen, data, dlen, out);
+}
+
+static int psa_aes_ccm(void *ctx, int enc, const uint8_t key[16], const uint8_t nonce[12],
+                       const uint8_t *aad, size_t aad_len,
+                       const uint8_t *in, size_t len, uint8_t *out, uint8_t tag[4])
+{
+    (void)ctx;
+    mbedtls_ccm_context c;
+    mbedtls_ccm_init(&c);
+    int rc = mbedtls_ccm_setkey(&c, MBEDTLS_CIPHER_ID_AES, key, 128);
+    if (rc == 0) {
+        if (enc) {
+            rc = mbedtls_ccm_encrypt_and_tag(&c, len, nonce, 12, aad, aad_len,
+                                             in, out, tag, 4);
+        } else {
+            rc = mbedtls_ccm_auth_decrypt(&c, len, nonce, 12, aad, aad_len,
+                                          in, out, tag, 4);
+        }
+    }
+    mbedtls_ccm_free(&c);
+    return rc;
+}
+
+static int psa_ecdh_keygen(void *ctx, uint8_t pubkey64[64])
+{
+    psa_ecdh_ctx_t *p = (psa_ecdh_ctx_t *)ctx;
+    if (p->ready) return 0;          /* 密钥对只生成一次（预生成，见 app_main） */
+
+    psa_key_attributes_t attr = psa_key_attributes_init();
+    psa_set_key_type(&attr, PSA_KEY_TYPE_ECC_KEY_PAIR(PSA_ECC_FAMILY_SECP_R1));
+    psa_set_key_bits(&attr, 256);
+    psa_set_key_usage_flags(&attr, PSA_KEY_USAGE_DERIVE);
+    psa_set_key_lifetime(&attr, PSA_KEY_LIFETIME_VOLATILE);
+
+    mbedtls_svc_key_id_t key = MBEDTLS_SVC_KEY_ID_INIT;
+    psa_status_t st = psa_generate_key(&attr, &key);
+    if (st != PSA_SUCCESS) return -1;
+
+    /* PSA 导出的是 uncompressed point（0x04||X||Y，65B）；
+     * SDK 要的是裸 X||Y（64B），去掉前缀即可。 */
+    uint8_t pub[65];
+    size_t plen = 0;
+    st = psa_export_public_key(key, pub, sizeof(pub), &plen);
+    if (st != PSA_SUCCESS || plen != 65 || pub[0] != 0x04) {
+        psa_destroy_key(key);
+        return -1;
+    }
+    memcpy(pubkey64, pub + 1, 64);
+    p->dev_key = key;
+    p->ready = 1;
+    return 0;
+}
+
+static int psa_ecdh_shared(void *ctx, const uint8_t app_pubkey64[64], uint8_t secret[32])
+{
+    psa_ecdh_ctx_t *p = (psa_ecdh_ctx_t *)ctx;
+    if (!p->ready) return -1;
+
+    /* App 公钥是裸 X||Y（64B），PSA 要 uncompressed point（0x04||X||Y，65B） */
+    uint8_t peer[65];
+    peer[0] = 0x04;
+    memcpy(peer + 1, app_pubkey64, 64);
+
+    size_t olen = 0;
+    psa_status_t st = psa_raw_key_agreement(PSA_ALG_ECDH, p->dev_key,
+                                            peer, sizeof(peer),
+                                            secret, 32, &olen);
+    return (st == PSA_SUCCESS && olen == 32) ? 0 : -1;
+}
+
+/* legacy PSK 的 0x04 dev_sign：SHA256 摘要后 ECDSA 签名，r||s 各 32B。
+ * PSA 的 psa_sign_hash 输出 DER，这里转成裸 r||s（PSK 帧要的就是这个格式）。 */
+static int psa_ecdsa_sign(void *ctx, const uint8_t *msg, size_t len, uint8_t sig64[64])
+{
+    psa_ecdh_ctx_t *p = (psa_ecdh_ctx_t *)ctx;
+    if (!p->ready) return -1;
+
+    uint8_t digest[32];
+    if (mbedtls_sha256(msg, len, digest, 0) != 0) return -1;
+
+    uint8_t der[72];
+    size_t der_len = 0;
+    psa_status_t st = psa_sign_hash(p->dev_key, PSA_ALG_ECDSA(PSA_ALG_SHA_256),
+                                    digest, sizeof(digest), der, sizeof(der), &der_len);
+    if (st != PSA_SUCCESS) return -1;
+
+    /* DER: 0x30 len 0x02 rlen r 0x02 slen s —— 拆出 r/s 补零到 32B */
+    if (der_len < 8 || der[0] != 0x30) return -1;
+    size_t i = 2;
+    if (der[i++] != 0x02) return -1;
+    size_t rlen = der[i++];
+    if (i + rlen > der_len) return -1;
+    memset(sig64, 0, 32);
+    size_t roff = 32 - rlen;
+    memcpy(sig64 + roff, der + i, rlen);
+    i += rlen;
+    if (der[i++] != 0x02) return -1;
+    size_t slen = der[i++];
+    if (i + slen > der_len) return -1;
+    memset(sig64 + 32, 0, 32);
+    size_t soff = 32 - slen;
+    memcpy(sig64 + 32 + soff, der + i, slen);
+    return 0;
+}
+
+static const miot_crypto_ops_t s_psa_crypto = {
+    .ctx          = &s_psa_ecdh,
+    .hmac_sha256  = psa_hmac_sha256,
+    .aes_ccm      = psa_aes_ccm,
+    .ecdh_keygen  = psa_ecdh_keygen,
+    .ecdh_shared  = psa_ecdh_shared,
+    .ecdsa_sign   = psa_ecdsa_sign,
+};
+
+void miot_port_esp32_crypto_init(void)
+{
+    psa_crypto_init();
+    miot_crypto_set_ops(&s_psa_crypto);
+}
+
+#else /* ================= legacy mbedTLS 3.x 后端 ================= */
 
 /* ---- ECDH 后端上下文：持有设备私钥 ---- */
 typedef struct {
@@ -165,3 +316,5 @@ void miot_port_esp32_crypto_init(void)
 {
     miot_crypto_set_ops(&s_esp_crypto);
 }
+
+#endif /* MIOT_PORT_USE_PSA */
