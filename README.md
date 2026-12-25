@@ -1,5 +1,20 @@
 # miot-ble-sdk
 
+## Windows 下用 VS Code 打开整个仓库
+
+需要本机安装 ESP-IDF v6.0.3 和所选芯片的工具链。打开仓库根目录或双击 [miot-ble-sdk-esp32.code-workspace](miot-ble-sdk-esp32.code-workspace)，工作区模式会关闭 CMake Tools 的自动配置。两种方式共用 [任务列表](.vscode/tasks.json)。
+
+1. 按 **Ctrl+Shift+B**，在弹出的终端输入工程编号或名称，如 `airm3_adv`。首次直接回车默认编译该工程，之后回车沿用本机上次选择。嵌套工程可输入 `ir_bus/hub`。
+2. 需要烧录或查看串口时，按 **Ctrl+Shift+P**，运行 **Tasks: Run Task（任务: 运行任务）**，搜索 **ESP32 ·**。可单独烧录、单独监控、编译烧录后监控或检查开发环境。请使用这些任务，根目录的普通 CMake 工程用于电脑端测试。
+3. 选择工程，再从当前电脑的串口列表输入编号或 COM 名称。核对开发板和端口后，输入大写 `FLASH` 才会执行烧录。烧录会改写板上固件，波特率为 115200，idf.py 会按需构建。单独监控不会烧录，建议先编译生成 ELF。按 **Ctrl+]** 退出监控，释放串口。
+4. 选择菜单中输入 `q` 可退出。任务在各自子目录运行，使用已有 `sdkconfig`，其次读取 `sdkconfig.defaults` 的目标。任务不会自动执行 set-target 或清空配置。若显示的芯片与开发板不符，请取消并核对项目。
+
+### 本机环境
+
+- PowerShell 启动器会查找 EIM 配置和 v6.0.3 激活脚本，依次检查 `I:\Espressif\v6.0.3\tools`、`C:\Espressif\tools`、`F:\EspressifTools\tools` 和用户目录下的 `.espressif\tools`，兼容 C 盘目录联接。若找不到脚本，也可从已激活 IDF 的环境启动 VS Code。
+- 若安装位置不同或有多套环境，可在 Windows 用户环境变量中将 `ESP_TASK_PROFILE` 指向本机的 `Microsoft.v6.0.3.PowerShell_profile.ps1` 完整路径，完全退出并重开 VS Code 后运行「检查开发环境」。
+- CMake 4.0.3 路径补充只在任务进程中生效。工程选择存于本机 `.vscode/.last-project`，不提交串口、缓存或本地配置。新工程只要在 `esp32/` 子目录中通过 CMake 引入 `project.cmake`，即可自动列出。
+
 [![CI](https://github.com/haohaozi328-arch/miot-ble-sdk/actions/workflows/ci.yml/badge.svg)](https://github.com/haohaozi328-arch/miot-ble-sdk/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/tag/haohaozi328-arch/miot-ble-sdk?label=release)](https://github.com/haohaozi328-arch/miot-ble-sdk/releases)
 [![Devices](https://img.shields.io/badge/verified%20devices-44-blue)](#设备清单)

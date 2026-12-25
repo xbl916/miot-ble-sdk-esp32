@@ -1,0 +1,11 @@
+{
+  "folders": [
+    { "path": "." }
+  ],
+  "settings": {
+    "cmake.configureOnOpen": false
+  },
+  "extensions": {
+    "recommendations": ["espressif.esp-idf-extension"]
+  }
+}

@@ -18,6 +18,11 @@ Makefile
 .DS_Store
 Thumbs.db
 .vscode/
+!/.vscode/
+/.vscode/*
+!/.vscode/tasks.json
+!/.vscode/esp-idf.ps1
+!/.vscode/idf_task.py
 .idea/
 
 # ESP-IDF 本地生成物（各人 chip/端口不同，不入库；模板见 sdkconfig.defaults）
